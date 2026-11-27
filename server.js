@@ -3,7 +3,7 @@ const cors = require('cors');
 const multer = require('multer');
 const pdfParse = require('pdf-parse');
 const mammoth = require('mammoth');
-const { GoogleGenAI } = require('@google/genai');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 const path = require('path');
 require('dotenv').config();
 
@@ -13,13 +13,13 @@ const port = process.env.PORT || 3001;
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
-// Configure multer for file uploads in memory
+// Configure multer for memory storage
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 } // 20MB limit
+  limits: { fileSize: 20 * 1024 * 1024 }
 });
 
-// Helper to extract text from buffer based on file type
+// Helper to extract text from buffer
 async function extractTextFromFile(buffer, mimeType, filename) {
   const extension = path.extname(filename).toLowerCase();
   
@@ -33,12 +33,10 @@ async function extractTextFromFile(buffer, mimeType, filename) {
     const docxData = await mammoth.extractRawText({ buffer });
     return docxData.value;
   } else {
-    // Plain text or markdown
     return buffer.toString('utf-8');
   }
 }
 
-// Prompt template instructing Gemini to categorize contracts
 const SYSTEM_PROMPT = `
 Eres un asistente legal experto en análisis, revisión y gestión documental de contratos.
 Tu tarea es clasificar de manera estricta y precisa el contrato provisto en una de las siguientes tres (3) categorías principales:
@@ -95,36 +93,26 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       });
     }
 
-    // Inicializar cliente Gemini con la API Key (usando el nuevo SDK @google/genai)
-    const ai = new GoogleGenAI({ apiKey: userApiKey });
-
-    // Truncar preventivamente si supera ~100k palabras para mantener respuesta ágil y dentro del free tier
-    const truncatedText = contractText.slice(0, 70000);
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: SYSTEM_PROMPT },
-            { text: `TEXTO DEL CONTRATO A ANALIZAR:\n\n${truncatedText}` }
-          ]
-        }
-      ],
-      config: {
+    const genAI = new GoogleGenerativeAI(userApiKey);
+    const model = genAI.getGenerativeModel({
+      model: 'gemini-1.5-flash',
+      generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.2
       }
     });
 
-    const responseText = response.text || '';
+    const truncatedText = contractText.slice(0, 70000);
+
+    const prompt = `${SYSTEM_PROMPT}\n\nTEXTO DEL CONTRATO A ANALIZAR:\n\n${truncatedText}`;
+    const result = await model.generateContent(prompt);
+    const response = await result.response;
+    const responseText = response.text() || '';
     
     let analysisResult;
     try {
       analysisResult = JSON.parse(responseText);
     } catch (parseError) {
-      // Fallback: extraer bloque json si viniera rodeado por markdown
       const jsonMatch = responseText.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         analysisResult = JSON.parse(jsonMatch[0]);
@@ -133,7 +121,6 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       }
     }
 
-    // Asegurarse de retornar datos del documento procesado
     return res.json({
       success: true,
       filename: req.file ? req.file.originalname : 'Texto directo',
@@ -150,7 +137,6 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
   }
 });
 
-// Health check para Railway
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -159,7 +145,6 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Servir archivos estáticos del frontend en producción (Railway)
 const clientBuildPath = path.join(__dirname, 'client', 'dist');
 app.use(express.static(clientBuildPath));
 

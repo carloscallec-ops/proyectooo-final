@@ -9,11 +9,18 @@
     "dev": "concurrently \"npm run start\" \"npm run client\"",
     "build": "cd client && npm install && npm run build"
   },
-  "keywords": ["contratos", "react", "gemini", "ai", "railway", "clasificador"],
+  "keywords": [
+    "contratos",
+    "react",
+    "gemini",
+    "ai",
+    "railway",
+    "clasificador"
+  ],
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@google/genai": "^0.1.2",
+    "@google/generative-ai": "^0.24.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
