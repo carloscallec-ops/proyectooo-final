@@ -3,7 +3,6 @@ const cors = require('cors');
 const multer = require('multer');
 const pdfParse = require('pdf-parse');
 const mammoth = require('mammoth');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const path = require('path');
 require('dotenv').config();
 
@@ -67,45 +66,75 @@ Debes responder ÚNICAMENTE en formato JSON válido estructurado con los siguien
 No agregues texto explicativo antes ni después del bloque JSON.
 `;
 
-// Helper para invocar modelos Flash-Lite con fallback automático para el Free Tier
-async function generateWithFlashLite(genAI, prompt) {
-  // Modelos ordenados con prioridad en Flash-Lite gratuito
-  const candidateModels = [
-    'gemini-2.5-flash-lite',
+// Llamada directa y compatible a la API REST de Google Gemini
+async function callGeminiRestApi(apiKey, prompt) {
+  // Lista de modelos ordenados para el Free Tier
+  const models = [
+    'gemini-2.0-flash',
     'gemini-2.0-flash-lite',
-    'gemini-2.0-flash-lite-preview-02-05',
+    'gemini-1.5-flash',
     'gemini-1.5-flash-8b',
-    'gemini-1.5-flash-latest',
-    'gemini-1.5-flash'
+    'gemini-1.5-pro'
   ];
 
   let lastError = null;
 
-  for (const modelName of candidateModels) {
+  for (const model of models) {
     try {
-      const model = genAI.getGenerativeModel({
-        model: modelName,
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.2
+      // Intentar v1beta y luego v1
+      const apiVersions = ['v1beta', 'v1'];
+      for (const apiVer of apiVersions) {
+        const url = `https://generativelanguage.googleapis.com/${apiVer}/models/${model}:generateContent?key=${apiKey}`;
+        
+        const payload = {
+          contents: [
+            {
+              parts: [
+                { text: prompt }
+              ]
+            }
+          ],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json'
+          }
+        };
+
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        const data = await res.json();
+
+        if (res.ok && data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
+          return {
+            text: data.candidates[0].content.parts[0].text,
+            modelUsed: model
+          };
         }
-      });
-      const result = await model.generateContent(prompt);
-      const response = await result.response;
-      const text = response.text();
-      if (text) {
-        return { text, usedModel: modelName };
+
+        if (data.error) {
+          lastError = new Error(`[${model} (${apiVer})]: ${data.error.message || JSON.stringify(data.error)}`);
+          // Si el error es de autenticación o permiso, no seguir probando modelos
+          if (data.error.code === 400 && data.error.message?.includes('API key not valid')) {
+            throw lastError;
+          }
+          if (data.error.code === 403 && data.error.message?.includes('free tier is not available')) {
+            throw lastError;
+          }
+        }
       }
     } catch (err) {
-      console.warn(`Intento con ${modelName} falló:`, err.message);
       lastError = err;
-      if (err.message && err.message.includes('API_KEY_INVALID')) {
+      if (err.message?.includes('API key not valid') || err.message?.includes('free tier is not available')) {
         throw err;
       }
     }
   }
 
-  throw lastError || new Error('No se pudo generar respuesta con los modelos Flash-Lite disponibles.');
+  throw lastError || new Error('No se pudo comunicar con los modelos de Google Gemini.');
 }
 
 app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
@@ -114,7 +143,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
     
     if (!userApiKey) {
       return res.status(400).json({
-        error: 'No se ha detectado la API Key de Google Gemini. Puedes ingresarla en la interfaz o configurarla en la variable de entorno GEMINI_API_KEY.'
+        error: 'No se ha detectado la API Key de Google Gemini. Por favor configúrala en el botón superior o como variable de entorno GEMINI_API_KEY en Railway.'
       });
     }
 
@@ -132,20 +161,19 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       });
     }
 
-    const genAI = new GoogleGenerativeAI(userApiKey);
     const truncatedText = contractText.slice(0, 70000);
     const prompt = `${SYSTEM_PROMPT}\n\nTEXTO DEL CONTRATO A ANALIZAR:\n\n${truncatedText}`;
 
     let resultData;
     try {
-      resultData = await generateWithFlashLite(genAI, prompt);
-    } catch (genErr) {
-      if (genErr.message && genErr.message.includes('403 Forbidden')) {
+      resultData = await callGeminiRestApi(userApiKey, prompt);
+    } catch (apiErr) {
+      if (apiErr.message && apiErr.message.includes('free tier is not available')) {
         return res.status(403).json({
-          error: 'Error 403 de Google AI Studio: Tu clave de API actual está asociada a un proyecto con restricciones. Por favor genera una nueva API Key en https://aistudio.google.com/apikey seleccionando "Create API key in new project" (Crear clave en un proyecto nuevo), ya que el proyecto nuevo siempre viene con el nivel 100% gratuito habilitado sin tarjeta.'
+          error: 'Error 403: Tu clave de API actual está ligada a un proyecto de Google Cloud con restricciones de facturación. Ve a https://aistudio.google.com/apikey y crea una clave seleccionando "Create API key in new project" (este sí tiene el nivel 100% gratuito habilitado).'
         });
       }
-      throw genErr;
+      throw apiErr;
     }
 
     const responseText = resultData.text;
@@ -157,7 +185,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       if (jsonMatch) {
         analysisResult = JSON.parse(jsonMatch[0]);
       } else {
-        throw new Error('No se pudo interpretar el formato JSON del modelo Gemini Flash-Lite.');
+        throw new Error('No se pudo interpretar el formato JSON del modelo.');
       }
     }
 
@@ -166,14 +194,14 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       filename: req.file ? req.file.originalname : 'Texto directo',
       filesize: req.file ? req.file.size : contractText.length,
       analyzedAt: new Date().toISOString(),
-      modelUsed: resultData.usedModel,
+      modelUsed: resultData.modelUsed,
       analysis: analysisResult
     });
 
   } catch (err) {
     console.error('Error durante el análisis del contrato:', err);
     return res.status(500).json({
-      error: err.message || 'Ocurrió un error inesperado al procesar el contrato con Google Gemini Flash-Lite.'
+      error: err.message || 'Ocurrió un error inesperado al procesar el contrato con Google Gemini.'
     });
   }
 });
@@ -181,7 +209,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'Agente Analizador de Contratos - Gemini Flash-Lite',
+    service: 'Agente Analizador de Contratos - Google Gemini REST',
     timestamp: new Date().toISOString()
   });
 });
