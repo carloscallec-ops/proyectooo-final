@@ -66,75 +66,94 @@ Debes responder ÚNICAMENTE en formato JSON válido estructurado con los siguien
 No agregues texto explicativo antes ni después del bloque JSON.
 `;
 
-// Llamada directa y compatible a la API REST de Google Gemini
+// Consulta dinámica a Google AI Studio para ver los modelos soportados exactamente por tu API Key
 async function callGeminiRestApi(apiKey, prompt) {
-  // Lista de modelos ordenados para el Free Tier
-  const models = [
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
-    'gemini-1.5-flash',
-    'gemini-1.5-flash-8b',
-    'gemini-1.5-pro'
-  ];
+  let availableModels = [];
+
+  try {
+    const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    const listData = await listRes.json();
+
+    if (listData.models && Array.isArray(listData.models)) {
+      availableModels = listData.models
+        .filter(m => m.supportedGenerationMethods && m.supportedGenerationMethods.includes('generateContent'))
+        .map(m => m.name.replace(/^models\//, ''));
+    }
+  } catch (err) {
+    console.warn('No se pudo listar modelos dinámicamente:', err.message);
+  }
+
+  // Si no se pudo listar, usar los nombres canónicos
+  if (availableModels.length === 0) {
+    availableModels = [
+      'gemini-2.5-flash-lite',
+      'gemini-2.0-flash-lite',
+      'gemini-2.0-flash',
+      'gemini-1.5-flash-latest',
+      'gemini-1.5-flash',
+      'gemini-1.5-flash-8b'
+    ];
+  } else {
+    // Priorizar los Flash-Lite y Flash gratuitos que estén en tu cuenta
+    const priority = ['flash-lite', 'flash', 'pro'];
+    availableModels.sort((a, b) => {
+      const aScore = priority.findIndex(p => a.toLowerCase().includes(p));
+      const bScore = priority.findIndex(p => b.toLowerCase().includes(p));
+      return (aScore === -1 ? 99 : aScore) - (bScore === -1 ? 99 : bScore);
+    });
+  }
 
   let lastError = null;
 
-  for (const model of models) {
-    try {
-      // Intentar v1beta y luego v1
-      const apiVersions = ['v1beta', 'v1'];
-      for (const apiVer of apiVersions) {
-        const url = `https://generativelanguage.googleapis.com/${apiVer}/models/${model}:generateContent?key=${apiKey}`;
-        
-        const payload = {
-          contents: [
-            {
-              parts: [
-                { text: prompt }
-              ]
-            }
-          ],
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: 'application/json'
-          }
-        };
-
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-
-        const data = await res.json();
-
-        if (res.ok && data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
-          return {
-            text: data.candidates[0].content.parts[0].text,
-            modelUsed: model
-          };
+  for (const model of availableModels) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    
+    const payload = {
+      contents: [
+        {
+          parts: [{ text: prompt }]
         }
+      ],
+      generationConfig: {
+        temperature: 0.2,
+        responseMimeType: 'application/json'
+      }
+    };
 
-        if (data.error) {
-          lastError = new Error(`[${model} (${apiVer})]: ${data.error.message || JSON.stringify(data.error)}`);
-          // Si el error es de autenticación o permiso, no seguir probando modelos
-          if (data.error.code === 400 && data.error.message?.includes('API key not valid')) {
-            throw lastError;
-          }
-          if (data.error.code === 403 && data.error.message?.includes('free tier is not available')) {
-            throw lastError;
-          }
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await res.json();
+
+      if (res.ok && data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
+        return {
+          text: data.candidates[0].content.parts[0].text,
+          modelUsed: model
+        };
+      }
+
+      if (data.error) {
+        lastError = new Error(`[${model}]: ${data.error.message || JSON.stringify(data.error)}`);
+        if (data.error.code === 400 && data.error.message?.includes('API key not valid')) {
+          throw lastError;
+        }
+        if (data.error.code === 403 && data.error.message?.includes('free tier is not available')) {
+          throw lastError;
         }
       }
-    } catch (err) {
-      lastError = err;
-      if (err.message?.includes('API key not valid') || err.message?.includes('free tier is not available')) {
-        throw err;
+    } catch (reqErr) {
+      lastError = reqErr;
+      if (reqErr.message?.includes('API key not valid') || reqErr.message?.includes('free tier is not available')) {
+        throw reqErr;
       }
     }
   }
 
-  throw lastError || new Error('No se pudo comunicar con los modelos de Google Gemini.');
+  throw lastError || new Error('No se pudo procesar con los modelos disponibles.');
 }
 
 app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
@@ -143,7 +162,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
     
     if (!userApiKey) {
       return res.status(400).json({
-        error: 'No se ha detectado la API Key de Google Gemini. Por favor configúrala en el botón superior o como variable de entorno GEMINI_API_KEY en Railway.'
+        error: 'No se ha detectado la API Key de Google Gemini. Por favor configúrala en el botón superior o en las variables de entorno de Railway.'
       });
     }
 
@@ -170,7 +189,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
     } catch (apiErr) {
       if (apiErr.message && apiErr.message.includes('free tier is not available')) {
         return res.status(403).json({
-          error: 'Error 403: Tu clave de API actual está ligada a un proyecto de Google Cloud con restricciones de facturación. Ve a https://aistudio.google.com/apikey y crea una clave seleccionando "Create API key in new project" (este sí tiene el nivel 100% gratuito habilitado).'
+          error: 'Error 403: Tu clave de API actual está ligada a un proyecto con restricciones. Ve a https://aistudio.google.com/apikey y crea una clave seleccionando "Create API key in new project" (este sí tiene el nivel 100% gratuito habilitado).'
         });
       }
       throw apiErr;
@@ -209,7 +228,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'Agente Analizador de Contratos - Google Gemini REST',
+    service: 'Agente Analizador de Contratos - Autodiscovery Gemini',
     timestamp: new Date().toISOString()
   });
 });
