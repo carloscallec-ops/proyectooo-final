@@ -13,13 +13,11 @@ const port = process.env.PORT || 3001;
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
-// Configure multer for memory storage
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024 }
 });
 
-// Helper to extract text from buffer
 async function extractTextFromFile(buffer, mimeType, filename) {
   const extension = path.extname(filename).toLowerCase();
   
@@ -69,6 +67,47 @@ Debes responder ÚNICAMENTE en formato JSON válido estructurado con los siguien
 No agregues texto explicativo antes ni después del bloque JSON.
 `;
 
+// Helper para intentar con varios modelos compatibles con el Free Tier
+async function generateWithFallbackModels(genAI, prompt) {
+  // Lista de modelos disponibles en el nivel gratuito de Google AI Studio
+  const candidateModels = [
+    'gemini-1.5-flash-latest',
+    'gemini-1.5-flash',
+    'gemini-1.5-flash-8b',
+    'gemini-2.0-flash-exp',
+    'gemini-1.0-pro'
+  ];
+
+  let lastError = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.2
+        }
+      });
+      const result = await model.generateContent(prompt);
+      const response = await result.response;
+      const text = response.text();
+      if (text) {
+        return text;
+      }
+    } catch (err) {
+      console.warn(`Intento con modelo ${modelName} falló:`, err.message);
+      lastError = err;
+      // Si el error no es de cuota/modelo no disponible (por ejemplo API Key inválida), no reintentar
+      if (err.message && err.message.includes('API_KEY_INVALID')) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError || new Error('No se pudo generar respuesta con ninguno de los modelos gratuitos.');
+}
+
 app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
   try {
     const userApiKey = req.headers['x-gemini-api-key'] || process.env.GEMINI_API_KEY;
@@ -94,21 +133,21 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
     }
 
     const genAI = new GoogleGenerativeAI(userApiKey);
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-1.5-flash',
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.2
-      }
-    });
-
     const truncatedText = contractText.slice(0, 70000);
-
     const prompt = `${SYSTEM_PROMPT}\n\nTEXTO DEL CONTRATO A ANALIZAR:\n\n${truncatedText}`;
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const responseText = response.text() || '';
-    
+
+    let responseText = '';
+    try {
+      responseText = await generateWithFallbackModels(genAI, prompt);
+    } catch (genErr) {
+      if (genErr.message && genErr.message.includes('403 Forbidden')) {
+        return res.status(403).json({
+          error: 'Error 403 de Google AI Studio: Tu clave de API actual está asociada a un proyecto que tiene restricciones o requiere configuración. Por favor genera una nueva API Key en https://aistudio.google.com/apikey seleccionando "Create API key in new project" (Crear clave en un proyecto nuevo), ya que el proyecto nuevo siempre viene con el nivel 100% gratuito habilitado sin tarjeta.'
+        });
+      }
+      throw genErr;
+    }
+
     let analysisResult;
     try {
       analysisResult = JSON.parse(responseText);
@@ -117,7 +156,7 @@ app.post('/api/analyze', upload.single('contractFile'), async (req, res) => {
       if (jsonMatch) {
         analysisResult = JSON.parse(jsonMatch[0]);
       } else {
-        throw new Error('No se pudo parsear el resultado JSON del modelo Gemini.');
+        throw new Error('No se pudo interpretar el formato JSON del modelo Gemini.');
       }
     }
 
